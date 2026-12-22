@@ -26,7 +26,7 @@ Module.prototype.require = function (id) {
     useMultiFileAuthState: async (dir) => {
       fs.mkdirSync(dir, { recursive: true });
       return {
-        state: { creds: {}, keys: {} },
+        state: { creds: {}, keys: { get: async () => ({}), set: async () => {} } },
         saveCreds: async () => {
           // Mimic Baileys writing creds once the link completes.
           fs.writeFileSync(
@@ -43,8 +43,9 @@ Module.prototype.require = function (id) {
       sock.uploadPreKeys = async () => {};
       sock.user = { id: "15551234567:3@s.whatsapp.net", name: "Test" };
       sock.requestPairingCode = async () => "ABCD1234";
-      sock.sendMessage = async (jid, content) => {
+      sock.sendMessage = async (jid, content, { messageId } = {}) => {
         sent.push({ jid, text: content.text });
+        setImmediate(() => sock.ws.emit("CB:ack,class:message", { attrs: { id: messageId } }));
         return { key: { id: "M" } };
       };
       sockets.push(sock);

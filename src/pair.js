@@ -9,6 +9,7 @@ const {
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
   jidNormalizedUser,
+  generateMessageIDV2,
   DisconnectReason,
 } = require("@whiskeysockets/baileys");
 
@@ -22,6 +23,10 @@ const JOB_TTL = 5 * 60_000;
 // Reconnects are expected (see below), but a socket that keeps flapping should
 // give up rather than hold a slot for the full TTL.
 const MAX_ATTEMPTS = 6;
+
+// Once linked, how long a delivery may take before the time limit applies to it.
+const DELIVERY_GRACE = 60_000;
+const ACK_WAIT = 8_000;
 
 const jobs = new Map();
 
@@ -71,6 +76,42 @@ setInterval(reap, 30_000).unref();
  */
 const registerSmallKeyBatch = (sock) => sock.uploadPreKeys(PRE_KEYS);
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Send a text and wait for WhatsApp to confirm it. sendMessage() resolves once
+ * the bytes have left, which says nothing about whether they were accepted.
+ */
+async function sendConfirmed(sock, jid, text) {
+  const messageId = generateMessageIDV2(sock.user?.id);
+  let stop;
+  const answer = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve("unconfirmed"), ACK_WAIT);
+    const onAck = ({ attrs }) => {
+      if (attrs.id !== messageId) return;
+      if (attrs.error) reject(new Error(`WhatsApp refused the message (${attrs.error})`));
+      else resolve("confirmed");
+    };
+    const onUpdate = ({ connection, lastDisconnect }) => {
+      if (connection === "close") reject(lastDisconnect?.error || new Error("Connection Closed"));
+    };
+    sock.ws.on("CB:ack,class:message", onAck);
+    sock.ev.on("connection.update", onUpdate);
+    stop = () => {
+      clearTimeout(timer);
+      sock.ws.off("CB:ack,class:message", onAck);
+      sock.ev.off("connection.update", onUpdate);
+    };
+  });
+  answer.catch(() => {}); // sendMessage may reject first
+  try {
+    await sock.sendMessage(jid, { text }, { messageId });
+    return await answer;
+  } finally {
+    stop();
+  }
+}
+
 /**
  * Run one pairing attempt: by code when given a phone number, by QR without one.
  *
@@ -119,14 +160,32 @@ async function startPairing(phone, { site }) {
     let codeRequested = false;
     let credsWritten = false;
     let keysRegistered = false;
+    let linkedAt = 0;
+    const sent = { id: false, guide: false };
+    const dropped = new WeakSet();
+
+    // Baileys saves in the background, and a save that overlaps the wipe puts
+    // the login back on disk. So saves are tracked, and refused once wiping.
+    let wiping = false;
+    const saves = new Set();
+    const tracked = (save) => async (...args) => {
+      if (wiping) return;
+      const running = Promise.resolve(save(...args)).finally(() => saves.delete(running));
+      saves.add(running);
+      return running;
+    };
 
     const cleanup = async () => {
+      wiping = true;
       try {
         // ws.close() — NOT logout(). Logging out would invalidate the very
         // credentials just issued, leaving the user with a dead session ID.
         sock?.ws?.close();
       } catch {}
-      await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+      await Promise.allSettled([...saves]);
+      await fs.promises
+        .rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+        .catch((err) => note("wipe-failed", err.code));
     };
 
     const fail = async (message, code) => {
@@ -139,15 +198,33 @@ async function startPairing(phone, { site }) {
       await cleanup();
     };
 
-    job.abort = () => void fail(`Timed out — the ${byQr ? "QR code was never scanned" : "code was never used"}.`);
+    job.abort = () => {
+      if (linkedAt && Date.now() - linkedAt < DELIVERY_GRACE) return;
+      if (linkedAt) return void fail("Linked, but WhatsApp kept disconnecting before your session ID could be sent. Please try again.");
+      void fail(`Timed out — the ${byQr ? "QR code was never scanned" : "code was never used"}.`);
+    };
 
     await fs.promises.mkdir(dir, { recursive: true });
-    const { state, saveCreds } = await useMultiFileAuthState(dir);
+    const auth = await useMultiFileAuthState(dir);
+    const { state } = auth;
+    const saveCreds = tracked(auth.saveCreds);
+    state.keys.set = tracked(state.keys.set.bind(state.keys));
     const { version } = await fetchLatestBaileysVersion();
     note("wa-version", version.join("."));
 
-    const deliver = async () => {
-      settled = true;
+    /**
+     * Send the session ID, then the guide, over a connection that just opened.
+     *
+     * WhatsApp may drop a new device's connection within seconds of its first
+     * login. That is not a failure: the close handler reconnects, which calls
+     * this again, and `sent` makes it carry on from where it stopped.
+     */
+    const deliver = async (live) => {
+      const firstOpen = !linkedAt;
+      if (firstOpen) {
+        linkedAt = Date.now();
+        attempt = 1; // the attempts so far went on linking, which worked
+      }
       job.state = "linked";
       note("connection-open");
 
@@ -156,36 +233,45 @@ async function startPairing(phone, { site }) {
         // account JID isn't stable for a moment after open.
         const credsPath = path.join(dir, "creds.json");
         const deadline = Date.now() + 15_000;
-        while ((!credsWritten || !fs.existsSync(credsPath)) && Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 400));
-        }
-        await new Promise((r) => setTimeout(r, 2500));
+        while ((!credsWritten || !fs.existsSync(credsPath)) && Date.now() < deadline) await sleep(400);
+        await sleep(firstOpen ? 2500 : 500);
+        if (settled || dropped.has(live)) return;
 
         if (!fs.existsSync(credsPath)) throw new Error("WhatsApp never sent the session data.");
 
-        // Carries the pre-keys and app-state keys as well as the login, so the
-        // bot starts with them in place rather than rebuilding them.
-        const { sessionId, fileCount, preKeys } = await buildSessionId(dir);
-        note("session-packed", `${fileCount} files, ${preKeys} keys on disk, ${sessionId.length} chars`);
-
         // sock.user.id carries a :device suffix that will not route.
-        const me = jidNormalizedUser(sock.user.id);
+        const me = jidNormalizedUser(live.user.id);
 
         // Two messages on purpose: the ID alone is one long-press to copy,
         // with no surrounding text to accidentally select.
-        await sock.sendMessage(me, { text: sessionId });
-        await sock.sendMessage(me, { text: deployMessage({ site }) });
-
-        job.state = "sent";
-        job.sentTo = me.split("@")[0];
-        note("delivered");
+        if (!sent.id) {
+          // Carries the pre-keys and app-state keys as well as the login, so the
+          // bot starts with them in place rather than rebuilding them.
+          const { sessionId, fileCount, preKeys } = await buildSessionId(dir);
+          note("session-packed", `${fileCount} files, ${preKeys} keys on disk, ${sessionId.length} chars`);
+          note("id-sent", await sendConfirmed(live, me, sessionId));
+          sent.id = true;
+        }
+        if (!sent.guide) {
+          note("guide-sent", await sendConfirmed(live, me, deployMessage({ site })));
+          sent.guide = true;
+        }
       } catch (err) {
-        job.state = "failed";
-        job.error = `Linked, but I couldn't send your session ID: ${err.message}`;
-        note("delivery-failed", err.message);
-      } finally {
-        await cleanup();
+        if (settled) return;
+        const closed = dropped.has(live) || err?.output?.statusCode === DisconnectReason.connectionClosed;
+        if (closed) return note("delivery-interrupted", err.message);
+
+        // With the ID delivered they have what they came for, guide or not.
+        note(sent.id ? "guide-not-sent" : "delivery-failed", err.message);
+        if (!sent.id) return void (await fail(`Linked, but I couldn't send your session ID: ${err.message}`));
       }
+
+      if (settled) return;
+      settled = true;
+      job.state = "sent";
+      job.sentTo = jidNormalizedUser(live.user.id).split("@")[0];
+      note("delivered");
+      await cleanup();
     };
 
     const connect = async () => {
@@ -193,7 +279,7 @@ async function startPairing(phone, { site }) {
       attempt += 1;
       note("socket-open", `attempt ${attempt}`);
 
-      sock = makeWASocket({
+      const live = (sock = makeWASocket({
         version,
         auth: state,
         logger,
@@ -201,17 +287,14 @@ async function startPairing(phone, { site }) {
         browser: ["Ubuntu", "Chrome", "20.0.04"],
         syncFullHistory: false,
         markOnlineOnConnect: false,
-      });
+      }));
 
       sock.ev.on("creds.update", async () => {
         if (!credsWritten) note("creds-first-write");
         credsWritten = true;
-        // Baileys can still be saving when the directory is wiped at the end.
-        // Left uncaught, that would take the server down with everyone else's
-        // pairing in progress.
-        await saveCreds().catch((err) => {
-          if (fs.existsSync(dir)) note("creds-save-failed", err.message);
-        });
+        // Uncaught, this would take the server down with everyone else's pairing
+        // in progress.
+        await saveCreds().catch((err) => note("creds-save-failed", err.message));
       });
 
       // WhatsApp accepted the login. Must run in this same event, not after
@@ -271,8 +354,9 @@ async function startPairing(phone, { site }) {
         if (qr) note("qr-offered", job.code ? "after a code was issued — code path may have failed" : "routine, before code request");
         if (connection === "connecting") note("connecting");
 
-        if (connection === "open") return void (await deliver());
+        if (connection === "open") return void (await deliver(live));
         if (connection !== "close") return;
+        dropped.add(live);
 
         const code = lastDisconnect?.error?.output?.statusCode;
         const why = lastDisconnect?.error?.message;
@@ -280,7 +364,12 @@ async function startPairing(phone, { site }) {
 
         // A real rejection — no amount of reconnecting will help.
         if (code === DisconnectReason.loggedOut || code === DisconnectReason.forbidden) {
-          return void (await fail("The pairing was rejected or cancelled on the phone.", code));
+          return void (await fail(
+            linkedAt
+              ? "WhatsApp unlinked this device before your session ID could be sent. Please try again."
+              : "The pairing was rejected or cancelled on the phone.",
+            code
+          ));
         }
         if (code === DisconnectReason.multideviceMismatch) {
           return void (await fail(
@@ -293,7 +382,7 @@ async function startPairing(phone, { site }) {
         // close after a code is accepted — reconnecting is how pairing
         // completes, not a retry of a failure. It's also the first reliable
         // signal that the code worked, so surface it.
-        if (code === DisconnectReason.restartRequired) {
+        if (code === DisconnectReason.restartRequired && !linkedAt) {
           job.state = "linking";
           job.qr = null;
         }

@@ -26,12 +26,16 @@ const until = async (fn, timeout = 25_000) => {
   return false;
 };
 
+/** What WhatsApp does with a message; scenarios swap this to misbehave. */
+const accept = (sock, message, extra = {}) =>
+  sock.ws.emit("CB:ack,class:message", node("ack", { class: "message", id: message.attrs.id, from: message.attrs.to, ...extra }));
+let onMessage = accept;
+
 const uploads = [];
 const messages = [];
 const sockets = [];
 let serverKeys = 0;
 let limited = false;
-let done = false;
 let refusals = 0;
 
 async function keyBundle(jid) {
@@ -86,7 +90,9 @@ async function answer(request) {
 
 function makeOfflineSocket(config) {
   const sock = b.makeWASocket({ ...config, waWebSocketUrl: "ws://127.0.0.1:9" });
-  Object.defineProperty(sock.ws, "isOpen", { get: () => true });
+  let hungUp = false;
+  Object.defineProperty(sock.ws, "isOpen", { get: () => !hungUp });
+  for (const end of ["CB:xmlstreamend", "CB:stream:error"]) sock.ws.prependListener(end, () => (hungUp = true));
   sock.ws.socket.removeAllListeners();
   sock.ws.socket.on("error", () => {});
   sock.ws.socket.send = (frame, done) => {
@@ -97,7 +103,10 @@ function makeOfflineSocket(config) {
         try { request = await b.decodeBinaryNode(Buffer.from(frame).subarray(header)); } catch {}
         if (request?.tag) break;
       }
-      if (request?.tag === "message") messages.push(request);
+      if (request?.tag === "message") {
+        messages.push(request);
+        onMessage(sock, request);
+      }
       if (request?.tag === "iq") sock.ws.emit(`TAG:${request.attrs.id}`, await answer(request));
     })();
   };
@@ -133,8 +142,8 @@ async function link() {
   sockets[0].ws.emit("CB:stream:error", node("stream:error", { code: "515" }));
   assert(await until(() => sockets.length === 2), "reconnected after the 515 restart");
 }
-const login = () =>
-  sockets[1].ws.emit("CB:success", node("success", { lid: `${LID}:9@lid`, t: String(Math.floor(Date.now() / 1000)) }));
+const login = (sock = sockets[1]) =>
+  sock.ws.emit("CB:success", node("success", { lid: `${LID}:9@lid`, t: String(Math.floor(Date.now() / 1000)) }));
 
 const begin = async (title, phone) => {
   console.log(`\n── ${title} ${"─".repeat(Math.max(2, 48 - title.length))}\n`);
@@ -178,7 +187,7 @@ async function byCode() {
   // A save that lands after the directory is wiped must not kill the server.
   sockets[1].ev.emit("creds.update", { lastPropHash: "late" });
   await wait(300);
-  assert(!fs.existsSync(dir), "credentials wiped");
+  assert(await wiped(dir), "credentials wiped, and stay wiped");
   if (failures) console.log(trail(view));
 }
 
@@ -202,7 +211,7 @@ async function byScanning() {
   await finished(view);
   assert(view().state === "sent", "session ID delivered", view().error || "");
   assert(messages.length === 2, "two messages reached WhatsApp", `got ${messages.length}`);
-  assert(!fs.existsSync(dir), "credentials wiped");
+  assert(await wiped(dir), "credentials wiped, and stay wiped");
   if (failures) console.log(trail(view));
 }
 
@@ -213,21 +222,110 @@ async function refusedCode() {
   assert(view().state === "failed" && refusals === 1, "stops after one refusal", `asked ${refusals} time(s)`);
   assert(view().rateLimited, "page is told it is a limit, so it can offer a QR");
   assert(/at least an hour/.test(view().error), "says to wait, in plain words", view().error);
-  assert(!fs.existsSync(dir), "credentials wiped");
+  assert(await wiped(dir), "credentials wiped, and stay wiped");
   limited = false;
 }
 
-(async () => {
-  await byCode();
-  await byScanning();
-  await refusedCode();
-  done = true;
-  assert(!crashes.length, "no unhandled errors in any of it", crashes.join("; "));
-  console.log(failures ? `\n❌ ${failures} assertion(s) failed\n` : "\n✅ all real-Baileys assertions passed\n");
-  process.exit(failures ? 1 : 0);
-})().catch((err) => {
-  console.error("\n❌ the test itself broke:", err);
-  process.exit(1);
-});
-// Running out of things to wait for is not a pass.
-process.on("exit", (code) => { if (!done && !code) process.exitCode = 1; });
+/** Gone, and not put back by a save that was still running. */
+async function wiped(dir) {
+  await until(() => !fs.existsSync(dir), 2_000);
+  await wait(500);
+  return !fs.existsSync(dir);
+}
+
+const drop = (sock) => sock.ws.emit("CB:xmlstreamend", node("xmlstreamend"));
+const events = (view) => view().trail.map((e) => e.event);
+
+/** WhatsApp hangs up on the new device before the ID has gone out. */
+async function droppedBeforeSending() {
+  const { view } = await begin("Dropped just after login", ME);
+  await until(() => view().code);
+  await link();
+  login();
+  assert(await until(() => view().state === "linked"), "linked");
+  await wait(500);
+  drop(sockets[1]);
+  assert(await until(() => sockets.length === 3), "reconnected with the same login");
+  assert(/closed.*status=428/.test(trail(view).replace(/\n/g, " ")), "reason for the drop is in the trail");
+  login(sockets[2]);
+  await finished(view);
+  assert(view().state === "sent", "session ID delivered", view().error || "");
+  assert(messages.length === 2, "ID and guide sent once each", `got ${messages.length}`);
+  assert(uploads.join() === "30", "keys not registered twice", `uploads: ${uploads.join()}`);
+  if (failures) console.log(trail(view));
+}
+
+/** WhatsApp hangs up after the ID was written but before confirming it. */
+async function droppedWhileSending() {
+  const { view } = await begin("Dropped while sending", ME);
+  await until(() => view().code);
+  await link();
+  onMessage = (sock) => { onMessage = accept; drop(sock); };
+  login();
+  assert(await until(() => sockets.length === 3), "reconnected with the same login");
+  assert(view().state === "linked", "still in progress, not failed", view().state);
+  login(sockets[2]);
+  await finished(view);
+  assert(view().state === "sent", "session ID delivered", view().error || "");
+  assert(messages.length === 3, "unconfirmed ID sent again, then the guide", `got ${messages.length}`);
+  if (failures) console.log(trail(view));
+}
+
+async function refusedMessage() {
+  const { view, dir } = await begin("Message refused", ME);
+  await until(() => view().code);
+  await link();
+  onMessage = (sock, message) => accept(sock, message, { error: "463" });
+  login();
+  await finished(view);
+  assert(view().state === "failed" && /463/.test(view().error), "reported as failed, with WhatsApp's reason", view().error);
+  assert(!events(view).includes("delivered"), "never claims it was delivered");
+  assert(await wiped(dir), "credentials wiped, and stay wiped");
+}
+
+async function unlinked() {
+  const { view, dir } = await begin("Unlinked before sending", ME);
+  await until(() => view().code);
+  await link();
+  login();
+  await until(() => view().state === "linked");
+  sockets[1].ws.emit("CB:stream:error", node("stream:error", { code: "401" }, [node("conflict", { type: "device_removed" })]));
+  await finished(view);
+  assert(view().state === "failed" && /unlinked/.test(view().error), "says the device was unlinked", view().error);
+  await wait(1500);
+  assert(sockets.length === 2, "did not reconnect", `sockets=${sockets.length}`);
+  assert(await wiped(dir), "credentials wiped, and stay wiped");
+}
+
+const scenarios = { byCode, byScanning, refusedCode, droppedBeforeSending, droppedWhileSending, refusedMessage, unlinked };
+
+// Each scenario mostly waits, so they run side by side, one process each.
+if (!process.argv[2]) {
+  const { spawn } = require("child_process");
+  const run = (name) =>
+    new Promise((resolve) => {
+      let output = "";
+      const child = spawn(process.execPath, [__filename, name]);
+      for (const stream of [child.stdout, child.stderr]) stream.on("data", (d) => (output += d));
+      child.on("close", (code) => {
+        console.log(output.split("\n").filter((l) => !/^\[[0-9a-f]{16}\]/.test(l)).join("\n").trimEnd());
+        resolve(code === 0);
+      });
+    });
+  Promise.all(Object.keys(scenarios).map(run)).then((passed) => {
+    const bad = passed.filter((ok) => !ok).length;
+    console.log(bad ? `\n❌ ${bad} scenario(s) failed\n` : "\n✅ all real-Baileys scenarios passed\n");
+    process.exit(bad ? 1 : 0);
+  });
+} else {
+  scenarios[process.argv[2]]().then(async () => {
+    await wait(200);
+    assert(!crashes.length, "no unhandled errors", crashes.join("; "));
+    process.exit(failures ? 1 : 0);
+  }).catch((err) => {
+    console.error("\n❌ the test itself broke:", err);
+    process.exit(1);
+  });
+  // Running out of things to wait for is not a pass; only process.exit(0) is.
+  process.exitCode = 1;
+}

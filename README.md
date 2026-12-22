@@ -66,10 +66,12 @@ GET  /api/status/:id             → { state, code, qr, error, rateLimited, sent
    with the keys the bot needs into `David~…`, and sends two messages to the
    user's own JID — the bare session ID (one long-press to copy) and the deploy
    tutorial
+   Each is only counted once WhatsApp confirms it. If the connection drops first,
+   the site logs in again and carries on; the reason is in the debug trail
 4. The socket is closed with `ws.close()`, **not** `logout()` — logging out would
    invalidate the credentials that were just issued
-5. The temp directory is deleted in a `finally` that also runs on failure and on
-   timeout
+5. The temp directory is deleted on success, failure and timeout, after waiting
+   for any save still in progress so it can't be written back
 
 ### On credentials
 
