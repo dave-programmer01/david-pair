@@ -39,7 +39,8 @@ Module.prototype.require = function (id) {
     makeWASocket: () => {
       const sock = new EventEmitter();
       sock.ev = new EventEmitter();
-      sock.ws = { close: () => {} };
+      sock.ws = Object.assign(new EventEmitter(), { close: () => {} });
+      sock.uploadPreKeys = async () => {};
       sock.user = { id: "15551234567:3@s.whatsapp.net", name: "Test" };
       sock.requestPairingCode = async () => "ABCD1234";
       sock.sendMessage = async (jid, content) => {

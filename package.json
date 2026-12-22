@@ -4,14 +4,14 @@
   "description": "Pairing site that issues David-MD session IDs",
   "main": "server.js",
   "engines": {
-    "node": ">=20"
+    "node": ">=20.19"
   },
   "scripts": {
     "start": "node server.js",
-    "test": "node test/pairing-flow.js"
+    "test": "node test/pairing-flow.js && node test/real-baileys.js"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.16",
+    "@whiskeysockets/baileys": "7.2.4",
     "express": "^4.21.2",
     "pino": "^9.6.0"
   }

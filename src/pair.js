@@ -12,6 +12,7 @@ const {
 } = require("@whiskeysockets/baileys");
 
 const { deployMessage } = require("./tutorial");
+const { buildSessionId, PRE_KEYS } = require("./session-id");
 
 const logger = pino({ level: "silent" });
 
@@ -53,6 +54,17 @@ function reap() {
   }
 }
 setInterval(reap, 30_000).unref();
+
+/**
+ * Register a small batch of one-time keys, before Baileys registers its own.
+ *
+ * On first login Baileys 7 uploads 812, and every one has to travel inside the
+ * session ID for the bot to use it: that makes an ID of 264,000 characters,
+ * four times what WhatsApp will send. Baileys runs one upload at a time, so
+ * starting ours at login means its own waits for it and then does nothing.
+ * The bot tops the supply back up once it is running.
+ */
+const registerSmallKeyBatch = (sock) => sock.uploadPreKeys(PRE_KEYS);
 
 /**
  * Run one pairing attempt.
@@ -99,6 +111,7 @@ async function startPairing(phone, { site }) {
     let attempt = 0;
     let codeRequested = false;
     let credsWritten = false;
+    let keysRegistered = false;
 
     const cleanup = async () => {
       try {
@@ -142,18 +155,10 @@ async function startPairing(phone, { site }) {
 
         if (!fs.existsSync(credsPath)) throw new Error("WhatsApp never sent the session data.");
 
-        // Bundle the whole session directory, keyed by filename, so the bot
-        // starts with its pre-keys and app-state keys already in place rather
-        // than rebuilding them on first connect.
-        const files = {};
-        for (const file of await fs.promises.readdir(dir)) {
-          if (file.endsWith(".json")) {
-            const data = await fs.promises.readFile(path.join(dir, file));
-            files[file] = data.toString("base64");
-          }
-        }
-        const sessionId = `David~${Buffer.from(JSON.stringify(files)).toString("base64")}`;
-        const fileCount = Object.keys(files).length;
+        // Carries the pre-keys and app-state keys as well as the login, so the
+        // bot starts with them in place rather than rebuilding them.
+        const { sessionId, fileCount, preKeys } = await buildSessionId(dir);
+        note("session-packed", `${fileCount} files, ${preKeys} keys on disk, ${sessionId.length} chars`);
 
         // sock.user.id carries a :device suffix that will not route.
         const me = jidNormalizedUser(sock.user.id);
@@ -165,7 +170,7 @@ async function startPairing(phone, { site }) {
 
         job.state = "sent";
         job.sentTo = me.split("@")[0];
-        note("delivered", `${fileCount} files, ${sessionId.length} chars`);
+        note("delivered");
       } catch (err) {
         job.state = "failed";
         job.error = `Linked, but I couldn't send your session ID: ${err.message}`;
@@ -193,7 +198,22 @@ async function startPairing(phone, { site }) {
       sock.ev.on("creds.update", async () => {
         if (!credsWritten) note("creds-first-write");
         credsWritten = true;
-        await saveCreds();
+        // Baileys can still be saving when the directory is wiped at the end.
+        // Left uncaught, that would take the server down with everyone else's
+        // pairing in progress.
+        await saveCreds().catch((err) => {
+          if (fs.existsSync(dir)) note("creds-save-failed", err.message);
+        });
+      });
+
+      // WhatsApp accepted the login. Must run in this same event, not after
+      // `connection: open` — by then Baileys has uploaded its own batch.
+      sock.ws.on("CB:success", () => {
+        if (keysRegistered) return;
+        registerSmallKeyBatch(sock).then(
+          () => { keysRegistered = true; note("keys-registered", PRE_KEYS); },
+          (err) => note("keys-not-registered", err.message)
+        );
       });
 
       // Only ever request one code — on a reconnect the credentials already

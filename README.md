@@ -60,9 +60,10 @@ GET  /api/status/:id             → { state, code, error, sentTo }
 
 1. A per-request temp directory is created and a Baileys socket opened against it
 2. `requestPairingCode()` returns the code, which the browser polls for
-3. On `connection: open`, the site waits for `creds.json` to be written, base64s
-   it into `David~…`, and sends two messages to the user's own JID — the bare
-   session ID (one long-press to copy) and the deploy tutorial
+3. On `connection: open`, the site waits for `creds.json` to be written, packs it
+   with the keys the bot needs into `David~…`, and sends two messages to the
+   user's own JID — the bare session ID (one long-press to copy) and the deploy
+   tutorial
 4. The socket is closed with `ws.close()`, **not** `logout()` — logging out would
    invalidate the credentials that were just issued
 5. The temp directory is deleted in a `finally` that also runs on failure and on
