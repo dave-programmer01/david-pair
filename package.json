@@ -13,6 +13,10 @@
   "dependencies": {
     "@whiskeysockets/baileys": "7.2.4",
     "express": "^4.21.2",
-    "pino": "^9.6.0"
+    "pino": "^9.6.0",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "jsqr": "^1.4.0"
   }
 }

@@ -3,6 +3,7 @@ const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
 const pino = require("pino");
+const QRCode = require("qrcode");
 const {
   default: makeWASocket,
   useMultiFileAuthState,
@@ -28,7 +29,11 @@ const publicView = (job) => ({
   id: job.id,
   state: job.state,
   code: job.code || null,
+  // A picture of the QR code, only while there is one to scan.
+  qr: job.qr || null,
   error: job.error || null,
+  // Set when a new code would be refused too, so the page can suggest a QR.
+  rateLimited: !!job.rateLimited,
   sentTo: job.sentTo || null,
   // A plain event trail so a failed pair can be diagnosed from the browser.
   // Deliberately carries no credentials and no phone number.
@@ -67,7 +72,7 @@ setInterval(reap, 30_000).unref();
 const registerSmallKeyBatch = (sock) => sock.uploadPreKeys(PRE_KEYS);
 
 /**
- * Run one pairing attempt.
+ * Run one pairing attempt: by code when given a phone number, by QR without one.
  *
  * The important subtlety is that WhatsApp *closes the socket* as part of a
  * successful pairing-code link: once the code is accepted it replies 515
@@ -82,6 +87,7 @@ const registerSmallKeyBatch = (sock) => sock.uploadPreKeys(PRE_KEYS);
  *   • the session ID is sent to the user and then dropped — never logged
  */
 async function startPairing(phone, { site }) {
+  const byQr = !phone;
   const id = crypto.randomBytes(8).toString("hex");
   const dir = path.join(os.tmpdir(), `pair-${id}`);
 
@@ -89,6 +95,7 @@ async function startPairing(phone, { site }) {
     id,
     state: "starting",
     code: null,
+    qr: null,
     error: null,
     sentTo: null,
     createdAt: Date.now(),
@@ -127,11 +134,12 @@ async function startPairing(phone, { site }) {
       settled = true;
       job.state = "failed";
       job.error = message;
+      job.qr = null;
       note("failed", code ? `status=${code}` : message);
       await cleanup();
     };
 
-    job.abort = () => void fail("Timed out — the code was never used.");
+    job.abort = () => void fail(`Timed out — the ${byQr ? "QR code was never scanned" : "code was never used"}.`);
 
     await fs.promises.mkdir(dir, { recursive: true });
     const { state, saveCreds } = await useMultiFileAuthState(dir);
@@ -218,7 +226,7 @@ async function startPairing(phone, { site }) {
 
       // Only ever request one code — on a reconnect the credentials already
       // carry the registration, and asking again would invalidate it.
-      if (!codeRequested) {
+      if (!byQr && !codeRequested) {
         codeRequested = true;
         setTimeout(async () => {
           if (settled) return;
@@ -229,7 +237,15 @@ async function startPairing(phone, { site }) {
             job.state = "waiting";
             note("code-issued");
           } catch (err) {
-            await fail(`WhatsApp wouldn't issue a code: ${err.message}`);
+            if (err.message !== "rate-overlimit") {
+              return void (await fail(`WhatsApp wouldn't issue a code: ${err.message}`));
+            }
+            job.rateLimited = true;
+            note("rate-overlimit");
+            await fail(
+              "WhatsApp has paused pairing codes for this number because too many were requested. " +
+                "Wait at least an hour before asking for another — trying sooner can make the wait longer."
+            );
           }
         }, 2500);
       }
@@ -237,6 +253,16 @@ async function startPairing(phone, { site }) {
       sock.ev.on("connection.update", async (update) => {
         const { connection, lastDisconnect, qr } = update;
         if (settled) return;
+
+        if (qr && byQr) {
+          // WhatsApp replaces the code every 20 to 60 seconds; the page polls.
+          const picture = await QRCode.toDataURL(qr, { margin: 2, width: 560 });
+          if (settled || !["starting", "waiting"].includes(job.state)) return;
+          if (!job.qr) note("qr-shown");
+          job.qr = picture;
+          job.state = "waiting";
+          return;
+        }
 
         // Baileys always offers a QR on first connect, before the pairing code
         // is requested — that one is routine. A QR arriving *after* a code was
@@ -267,7 +293,10 @@ async function startPairing(phone, { site }) {
         // close after a code is accepted — reconnecting is how pairing
         // completes, not a retry of a failure. It's also the first reliable
         // signal that the code worked, so surface it.
-        if (code === DisconnectReason.restartRequired) job.state = "linking";
+        if (code === DisconnectReason.restartRequired) {
+          job.state = "linking";
+          job.qr = null;
+        }
 
         if (attempt >= MAX_ATTEMPTS) {
           return void (await fail(

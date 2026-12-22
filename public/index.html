@@ -51,6 +51,17 @@
   }
   button:hover:not(:disabled) { background: var(--accent-dim); }
   button:disabled { opacity: .55; cursor: not-allowed; }
+  button.ghost { background: transparent; color: var(--text); border: 1px solid var(--line); }
+  button.ghost:hover:not(:disabled) { background: var(--bg); }
+  .aside { color: var(--muted); font-size: .82rem; text-align: center; margin: .6rem 0 0; }
+
+  .qr:not([src]) { visibility: hidden; }
+  /* Always black on white: phones struggle to read an inverted QR code. */
+  .qr {
+    display: block; width: 100%; max-width: 280px; aspect-ratio: 1;
+    margin: 0 auto 1rem; background: #fff;
+    border: 1px solid var(--line); border-radius: 11px;
+  }
 
   .code {
     font: 700 2.6rem/1.2 ui-monospace, "SF Mono", Menlo, monospace;
@@ -109,11 +120,23 @@
     <input id="phone" type="tel" inputmode="numeric" autocomplete="tel"
            placeholder="2348012345678" aria-describedby="err">
     <button id="go">Get pairing code</button>
+    <button id="go-qr" class="ghost">Scan a QR code instead</button>
+    <p class="aside">To scan, open this page on a different screen from your phone.</p>
     <div class="status error hidden" id="err" role="alert"></div>
   </section>
 
-  <!-- Step 2 — code + linking instructions -->
+  <!-- Step 2 — code or QR, with linking instructions -->
   <section class="card hidden" id="code-card">
+    <div id="by-qr" class="hidden">
+      <img class="qr" id="qr" alt="QR code to scan with WhatsApp">
+      <ol>
+        <li>Open <b>WhatsApp</b> on your phone</li>
+        <li>Go to <b>Settings → Linked Devices</b></li>
+        <li>Tap <b>Link a Device</b></li>
+        <li>Point your phone at the code above</li>
+      </ol>
+    </div>
+    <div id="by-code">
     <p class="code" id="code">····-····</p>
     <ol>
       <li>Open <b>WhatsApp</b> on your phone</li>
@@ -122,9 +145,10 @@
       <li>Tap <b>Link with phone number instead</b></li>
       <li>Enter the code above</li>
     </ol>
+    </div>
     <div class="status" id="status">
       <span class="spinner"></span>
-      <span id="status-text">Waiting for you to enter the code…</span>
+      <span id="status-text">Asking WhatsApp for a code…</span>
     </div>
   </section>
 
@@ -158,7 +182,7 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const formCard = $("form-card"), codeCard = $("code-card"), doneCard = $("done-card");
-const phone = $("phone"), go = $("go"), err = $("err");
+const phone = $("phone"), go = $("go"), goQr = $("go-qr"), err = $("err");
 const statusBox = $("status"), statusText = $("status-text");
 
 let polling = null;
@@ -166,21 +190,36 @@ let polling = null;
 function showError(message) {
   err.textContent = message;
   err.classList.remove("hidden");
-  go.disabled = false;
+  go.disabled = goQr.disabled = false;
   go.textContent = "Get pairing code";
+  goQr.textContent = "Scan a QR code instead";
 }
 
 let currentJobId = null;
 let stalledAt = null;
+let byQr = false;
 
-function fail(message) {
+function fail(message, { rateLimited = false } = {}) {
   clearInterval(polling);
+  // Whatever was on screen no longer works, so don't leave it there to be tried.
+  $("by-code").classList.add("hidden");
+  $("by-qr").classList.add("hidden");
+  statusBox.style.marginTop = 0;
   statusBox.classList.add("error");
   statusBox.innerHTML = "";
   statusText.textContent = message;
   statusBox.appendChild(statusText);
 
+  // Scanning isn't covered by the limit on codes, so it can work right away.
+  if (rateLimited) {
+    const scan = document.createElement("button");
+    scan.textContent = "Scan a QR code instead";
+    scan.onclick = () => { location.hash = "qr"; location.reload(); };
+    codeCard.appendChild(scan);
+  }
+
   const retry = document.createElement("button");
+  if (rateLimited) retry.className = "ghost";
   retry.textContent = "Start over";
   retry.onclick = () => location.reload();
   codeCard.appendChild(retry);
@@ -189,9 +228,8 @@ function fail(message) {
   // so make that view one click away.
   const details = document.createElement("button");
   details.textContent = "Show technical details";
-  details.style.background = "transparent";
+  details.className = "ghost";
   details.style.color = "var(--muted)";
-  details.style.border = "1px solid var(--line)";
   details.onclick = async () => {
     details.disabled = true;
     const pre = document.createElement("pre");
@@ -208,21 +246,22 @@ function fail(message) {
   codeCard.appendChild(details);
 }
 
-async function start() {
+async function start(method) {
   const number = phone.value.replace(/[^0-9]/g, "");
   err.classList.add("hidden");
+  byQr = method === "qr";
 
-  if (number.length < 8) return showError("Enter your full number including the country code.");
+  if (!byQr && number.length < 8) return showError("Enter your full number including the country code.");
 
-  go.disabled = true;
-  go.textContent = "Connecting…";
+  go.disabled = goQr.disabled = true;
+  (byQr ? goQr : go).textContent = "Connecting…";
 
   let job;
   try {
     const res = await fetch("/api/pair", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ phone: number }),
+      body: JSON.stringify(byQr ? { method: "qr" } : { phone: number }),
     });
     job = await res.json();
     if (!res.ok) return showError(job.error || "Something went wrong. Try again.");
@@ -233,6 +272,8 @@ async function start() {
   currentJobId = job.id;
   formCard.classList.add("hidden");
   codeCard.classList.remove("hidden");
+  $("by-code").classList.toggle("hidden", byQr);
+  $("by-qr").classList.toggle("hidden", !byQr);
 
   polling = setInterval(() => poll(job.id), 1500);
   poll(job.id);
@@ -249,8 +290,15 @@ async function poll(id) {
   }
 
   if (job.code) $("code").textContent = job.code;
+  if (job.qr && $("qr").src !== job.qr) $("qr").src = job.qr;
+  // Once scanned the picture is spent; leaving it up invites a second scan.
+  if (byQr && ["linking", "linked"].includes(job.state)) $("by-qr").classList.add("hidden");
 
-  if (job.state === "waiting") statusText.textContent = "Waiting for you to enter the code…";
+  if (job.state === "waiting") {
+    statusText.textContent = byQr
+      ? "Waiting for you to scan. The code refreshes by itself."
+      : "Waiting for you to enter the code…";
+  }
   if (job.state === "linking") statusText.textContent = "Code accepted! Finishing the link…";
   if (job.state === "linked") statusText.textContent = "Linked! Generating your session ID…";
 
@@ -260,20 +308,29 @@ async function poll(id) {
     doneCard.classList.remove("hidden");
   }
 
-  if (job.state === "failed") return fail(job.error || "Pairing failed. Please try again.");
+  if (job.state === "failed") return fail(job.error || "Pairing failed. Please try again.", job);
 
   // A pair that simply stops moving used to sit on "waiting" forever with no
   // way to tell what happened. Surface it after two minutes.
-  if (!stalledAt) stalledAt = { state: job.state, since: Date.now() };
-  if (stalledAt.state !== job.state) stalledAt = { state: job.state, since: Date.now() };
+  // A fresh QR code counts as movement: it means WhatsApp is still there.
+  const progress = `${job.state} ${job.qr || ""}`;
+  if (stalledAt?.progress !== progress) stalledAt = { progress, since: Date.now() };
   else if (Date.now() - stalledAt.since > 120_000) {
     fail("This is taking longer than it should — WhatsApp hasn't responded.");
   }
 }
 
-go.addEventListener("click", start);
+go.addEventListener("click", () => start("code"));
+goQr.addEventListener("click", () => start("qr"));
 phone.addEventListener("keydown", (e) => { if (e.key === "Enter") start(); });
 phone.addEventListener("input", () => err.classList.add("hidden"));
+
+// Arrived from "Scan a QR code instead" after a refused code. Clear the marker
+// so reloading the page later starts from the beginning.
+if (location.hash === "#qr") {
+  history.replaceState(null, "", location.pathname);
+  start("qr");
+}
 </script>
 </body>
 </html>

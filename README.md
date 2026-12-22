@@ -6,7 +6,8 @@ The pairing site for [David-MD](https://github.com/dave-programmer01/david-md).
 
 A visitor enters their WhatsApp number, gets an 8-character pairing code, links
 it on their phone, and receives their `SESSION_ID` plus a full deploy tutorial
-**as a WhatsApp message to themselves**.
+**as a WhatsApp message to themselves**. They can scan a QR code instead, which
+also works while WhatsApp is refusing codes for a number (`rate-overlimit`).
 
 ---
 
@@ -52,14 +53,15 @@ pairing finishes well inside one request window.
 ## How it works
 
 ```
-POST /api/pair       { phone }   → { id, state, code }
-GET  /api/status/:id             → { state, code, error, sentTo }
+POST /api/pair       { phone } or { method: "qr" }   → { id, state }
+GET  /api/status/:id             → { state, code, qr, error, rateLimited, sentTo }
 ```
 
 `state` moves through `starting → waiting → linked → sent`, or lands on `failed`.
 
 1. A per-request temp directory is created and a Baileys socket opened against it
-2. `requestPairingCode()` returns the code, which the browser polls for
+2. `requestPairingCode()` returns the code, which the browser polls for — or, for
+   a QR, each new one WhatsApp sends is passed on as an image
 3. On `connection: open`, the site waits for `creds.json` to be written, packs it
    with the keys the bot needs into `David~…`, and sends two messages to the
    user's own JID — the bare session ID (one long-press to copy) and the deploy
