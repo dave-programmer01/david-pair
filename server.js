@@ -7,7 +7,11 @@ const PORT = process.env.PORT || 3000;
 
 app.disable("x-powered-by");
 app.use(express.json({ limit: "8kb" }));
-app.use(express.static(path.join(__dirname, "public"), { maxAge: "1h" }));
+// Browsers must check for a newer page every time. The page and this API change
+// together, and an hour-old copy of one doesn't match the other.
+app.use(express.static(path.join(__dirname, "public"), {
+  setHeaders: (res) => res.setHeader("Cache-Control", "no-cache"),
+}));
 
 // One pairing attempt per IP per minute. Each attempt holds an open WhatsApp
 // socket for up to five minutes, so this is a resource guard as much as an
